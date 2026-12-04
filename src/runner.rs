@@ -76,6 +76,16 @@ pub fn start(
             let command = display_command(&settings.whisper_bin, &args);
             let _ = tx.send(RunnerEvent::Command { command });
 
+            // The progress bar only exists with --verbose False. With verbose
+            // output we estimate progress from segment end timestamps instead,
+            // which needs the real duration of the file. Probe *before* spawning
+            // so the child cannot block on a full pipe while we measure it.
+            let duration = if settings.verbose {
+                probe_duration(file)
+            } else {
+                None
+            };
+
             let mut builder = Command::new(&settings.whisper_bin);
             builder
                 .args(&args)
@@ -101,14 +111,6 @@ pub fn start(
                 }
             };
 
-            // The progress bar only exists with --verbose False. With verbose
-            // output we estimate progress from segment end timestamps instead,
-            // which needs the real duration of the file.
-            let duration = if settings.verbose {
-                probe_duration(file)
-            } else {
-                None
-            };
             let _ = tx.send(RunnerEvent::FileStarted { index, duration });
 
             let mut readers = Vec::new();

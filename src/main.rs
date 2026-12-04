@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod picker;
 mod runner;
 mod ui;
 
@@ -9,6 +10,9 @@ use std::time::Duration;
 
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 
 use app::App;
 
@@ -20,6 +24,7 @@ pub struct Cli {
     pub model_dir: Option<String>,
     pub output_dir: Option<String>,
     pub output_format: Option<String>,
+    pub search_dirs: Option<String>,
     pub task: Option<String>,
     pub language: Option<String>,
     pub device: Option<String>,
@@ -72,6 +77,9 @@ impl Cli {
                 "--output-format" | "--output_format" | "--format" => {
                     cli.output_format =
                         Some(take_value(args, &mut index, inline, "--output-format")?)
+                }
+                "--search-dirs" | "--search_dirs" => {
+                    cli.search_dirs = Some(take_value(args, &mut index, inline, "--search-dirs")?)
                 }
                 "--task" => cli.task = Some(take_value(args, &mut index, inline, "--task")?),
                 "--language" => {
@@ -147,8 +155,59 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()>
             let event = event::read()?;
             app.handle_event(event);
         }
+        // Run the external picker after event handling, with a suspended terminal.
+        if app.pending_fzf {
+            app.pending_fzf = false;
+            run_fzf_picker(app, terminal);
+        }
     }
     Ok(())
+}
+
+/// Suspend the TUI, run `fzf`, resume, add selected files to the queue.
+fn run_fzf_picker(app: &mut App, terminal: &mut ratatui::DefaultTerminal) {
+    if app.run.is_some() {
+        app.set_message("Cannot add files while a job is running", true);
+        return;
+    }
+
+    if !picker::fzf_available() {
+        app.open_add_files(String::new());
+        app.set_message("fzf not found; using the add-files dialog", false);
+        return;
+    }
+
+    let candidates = app.fzf_candidates();
+    if candidates.is_empty() {
+        app.open_add_files(String::new());
+        app.set_message("No media files found; type paths manually", false);
+        return;
+    }
+
+    // Suspend: leave raw mode + alternate screen, release paste, let fzf own tty.
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
+
+    let picked = picker::pick_files(&candidates);
+
+    // Resume: re-enter alternate screen + raw mode + paste, clear stale frame.
+    let _ = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste);
+    let _ = enable_raw_mode();
+    let _ = terminal.clear();
+
+    match picked {
+        Ok(paths) if !paths.is_empty() => {
+            let added = app.add_exact_paths(&paths);
+            if added > 0 {
+                app.log_info(format!("{added} file(s) added from fzf."));
+                app.set_message(format!("{added} file(s) added from fzf"), false);
+            } else {
+                app.set_message("No new files added", true);
+            }
+        }
+        Ok(_) => app.set_message("fzf cancelled", false),
+        Err(err) => app.set_message(err, true),
+    }
 }
 
 fn print_help() {
@@ -166,6 +225,7 @@ OPTIONS:
     --format FORMAT            all, txt, srt, vtt, tsv, or json (default: all)
     --task TASK                transcribe or translate (default: transcribe)
     --language LANG            Audio language code; empty/auto to detect
+    --search-dirs DIRS         comma-separated folders scanned for the fzf picker
     --device DEVICE            cuda, cpu, or mps (default: cuda)
     --whisper-bin PATH         whisper command to use (default: whisper)
     -h, --help                 Show this help

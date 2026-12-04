@@ -20,6 +20,7 @@ Main focus:
 - The `whisper` command on `PATH` (for example from
   `uv tool install openai-whisper`).
 - `ffmpeg` and `ffprobe` to read media and measure duration.
+- `fzf` (optional) for `Ctrl+F` file picking; otherwise the built-in `a` dialog is used.
 
 Quick check:
 
@@ -37,11 +38,14 @@ cargo build --release
 ./target/release/whisper-tui
 ```
 
-Or install it into `~/.cargo/bin`:
+Or install it into `~/.local/bin` (ensure it is on `PATH`):
 
 ```bash
-cargo install --path .
+cargo build --release
+install -Dm755 target/release/whisper-tui ~/.local/bin/whisper-tui
 ```
+
+(`cargo install --path . --root ~/.local` also works.)
 
 Run it directly with files:
 
@@ -103,8 +107,10 @@ whisper's built-in model names. The status next to a model name means:
 | Key | Action |
 |---|---|
 | `a` | add files; paste paths, one per line |
+| `Ctrl+F` | pick files with `fzf` if installed (multi-select, filter); falls back to `a` |
 | `d` | remove the selected file |
-| `c` | clear the list |
+| `c` | clear the list (confirm; history is kept) |
+| `C` | clear history: queue + recent files + saved `file=` + `history.conf` (confirm; settings kept) |
 | `↑` / `↓` | select a file |
 
 **Options** panel:
@@ -115,6 +121,18 @@ whisper's built-in model names. The status next to a model name means:
 | `←` / `→` | change value or toggle |
 | `Space` | toggle on/off |
 | `Enter` | edit text or change value |
+| Model + `Enter` | open the model picker (see below) |
+| Model + `e` | manual model name or `.pt` path |
+
+**Model picker** (Enter on the `Model` row): type to fuzzy-filter, `↑`/`↓` to
+move, `Enter` to select, `Esc` to cancel. Shows **Downloaded** first then
+**Available, downloads on first use**, with `[ready]` / `[download]`, file size
+for downloaded models, and the `turbo` → `large-v3-turbo` alias. `Ctrl+E` (or
+manual `e`) opens a plain text field for custom model names or `.pt` paths.
+
+**Clear history**: `C` asks for confirmation, then empties the queue, the
+in-memory recent list, saved `file=` entries in `config.conf`, and
+`history.conf`. Your whisper options are not touched.
 
 **Log** panel:
 
@@ -141,6 +159,7 @@ Basic options:
 | Language | `--language` | `auto` (detect) |
 | Output format | `--output_format` | `all` |
 | Output dir | `--output_dir` | `.` |
+| Search dirs | `--search_dirs` | `~/Videos,~/Downloads,~/Music,~/Documents,.` |
 | Device | `--device` | `cuda` |
 
 Advanced options:
@@ -202,6 +221,15 @@ and when you press `Ctrl+S`. To use a different configuration:
 XDG_CONFIG_HOME=/tmp/whisper-config whisper-tui
 ```
 
+Recent files are stored separately in:
+
+```text
+$XDG_CONFIG_HOME/whisper-tui/history.conf
+```
+
+one `recent=<path>` per line (most recent first, capped at 200). The fzf picker
+offers these first. Clear it with `C` in the Files panel, or delete the file.
+
 ## Project layout
 
 ```text
@@ -210,9 +238,10 @@ whisper-tui/
 ├── README.md
 └── src/
     ├── main.rs      # CLI arguments, terminal setup, event loop
-    ├── app.rs       # state, keyboard, validation, queue
-    ├── config.rs    # settings, model discovery, config store
+    ├── app.rs       # state, keyboard, validation, queue, model picker
+    ├── config.rs    # settings, model discovery, config store, history
     ├── runner.rs    # runs whisper + progress parsing
+    ├── picker.rs    # optional fzf file picker + media scan
     └── ui.rs        # ratatui layout
 ```
 

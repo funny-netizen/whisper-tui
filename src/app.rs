@@ -109,6 +109,7 @@ pub enum Field {
     Language,
     OutputFormat,
     OutputDir,
+    SearchDirs,
     Device,
     WordTimestamps,
     HighlightWords,
@@ -134,6 +135,7 @@ pub const FIELDS: &[Field] = &[
     Field::Language,
     Field::OutputFormat,
     Field::OutputDir,
+    Field::SearchDirs,
     Field::Device,
     Field::WordTimestamps,
     Field::HighlightWords,
@@ -161,6 +163,7 @@ impl Field {
             Field::Language => "Language",
             Field::OutputFormat => "Output format",
             Field::OutputDir => "Output dir",
+            Field::SearchDirs => "Search dirs",
             Field::Device => "Device",
             Field::WordTimestamps => "Word timestamps",
             Field::HighlightWords => "Highlight words",
@@ -196,6 +199,9 @@ impl Field {
             }
             Field::OutputFormat => "all produces txt, vtt, srt, tsv, and json at once.",
             Field::OutputDir => "Folder for the transcripts. Created automatically if missing.",
+            Field::SearchDirs => {
+                "Comma-separated folders scanned for media when you press Ctrl+F to pick files with fzf."
+            }
             Field::Device => "cuda for NVIDIA GPUs, cpu for the processor, mps for Apple Silicon.",
             Field::WordTimestamps => {
                 "Timestamp for every word. Required for highlighting and line limits."
@@ -310,6 +316,43 @@ pub enum Popup {
     AddFiles {
         area: TextArea<'static>,
     },
+    /// Fuzzy model chooser. `filter` is a single-line text area; `selected`
+    /// indexes the filtered list (not including any non-model rows).
+    ModelPicker {
+        filter: TextArea<'static>,
+        selected: usize,
+    },
+    /// Yes/no confirmation before a destructive action.
+    Confirm {
+        message: String,
+        action: ConfirmAction,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConfirmAction {
+    ClearQueue,
+    ClearHistory,
+}
+
+/// A model row in the picker.
+#[derive(Clone, Debug)]
+pub struct ModelEntry {
+    pub name: String,
+    pub present: bool,
+    pub size: Option<u64>,
+    /// `turbo` / `large-v3-turbo` share one file; `turbo` is flagged alias.
+    pub alias_of: Option<String>,
+}
+
+impl ModelEntry {
+    pub fn status_label(&self) -> &'static str {
+        if self.present {
+            "[ready]"
+        } else {
+            "[download]"
+        }
+    }
 }
 
 pub struct RunState {
@@ -334,6 +377,11 @@ pub struct App {
     pub quit_when_done: bool,
     pub should_quit: bool,
     pub tick: u64,
+    /// Most recently used files, most recent first. Persisted in history.conf.
+    pub recent: Vec<PathBuf>,
+    /// Set by key handling; `main` runs the fzf picker after the event so it
+    /// can suspend and resume the terminal safely.
+    pub pending_fzf: bool,
 }
 
 impl App {
@@ -362,6 +410,9 @@ impl App {
         if let Some(value) = cli.device {
             settings.device = value;
         }
+        if let Some(value) = cli.search_dirs {
+            settings.search_dirs = value;
+        }
         if let Some(value) = cli.whisper_bin {
             settings.whisper_bin = value;
         }
@@ -387,6 +438,8 @@ impl App {
         let mut option_state = ListState::default();
         option_state.select(Some(0));
 
+        let mut recent = config::load_recent();
+
         let mut app = Self {
             settings,
             files,
@@ -404,7 +457,15 @@ impl App {
             quit_when_done: false,
             should_quit: false,
             tick: 0,
+            recent: Vec::new(),
+            pending_fzf: false,
         };
+
+        // Merge any files supplied on the command line / restored from config
+        // into recent history without losing previously stored entries.
+        let queued: Vec<PathBuf> = app.files.iter().map(|file| file.path.clone()).collect();
+        config::merge_recent(&mut recent, &queued);
+        app.recent = recent;
 
         app.log_startup();
         app
@@ -638,6 +699,21 @@ impl App {
                     area.insert_str(text);
                     self.popup = Some(Popup::AddFiles { area });
                 }
+                Popup::ModelPicker {
+                    mut filter,
+                    selected,
+                } => {
+                    filter.insert_str(text);
+                    let selected = clamp_selection(
+                        selected,
+                        filtered_models(&self.model_entries(), &filter_text(&filter)).len(),
+                    );
+                    self.popup = Some(Popup::ModelPicker { filter, selected });
+                }
+                // Confirm dialogs ignore pasted text.
+                Popup::Confirm { message, action } => {
+                    self.popup = Some(Popup::Confirm { message, action });
+                }
             }
             return;
         }
@@ -700,6 +776,64 @@ impl App {
                     area.input(key);
                     self.popup = Some(Popup::AddFiles { area });
                 }
+                Popup::ModelPicker {
+                    mut filter,
+                    selected,
+                } => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Esc => return,
+                        // Ctrl+E switches to manual model entry for custom names/paths.
+                        KeyCode::Char('e') if ctrl => {
+                            self.open_edit(Field::Model);
+                            return;
+                        }
+                        KeyCode::Enter => {
+                            let entries =
+                                filtered_models(&self.model_entries(), &filter_text(&filter));
+                            let index = clamp_selection(selected, entries.len());
+                            if let Some(entry) = entries.get(index) {
+                                let name = entry.name.clone();
+                                self.apply_edit(Field::Model, name);
+                            }
+                            return;
+                        }
+                        KeyCode::Up => {
+                            let len =
+                                filtered_models(&self.model_entries(), &filter_text(&filter)).len();
+                            let selected = clamp_selection(selected.saturating_sub(1), len);
+                            self.popup = Some(Popup::ModelPicker { filter, selected });
+                            return;
+                        }
+                        KeyCode::Down => {
+                            let len =
+                                filtered_models(&self.model_entries(), &filter_text(&filter)).len();
+                            let selected = clamp_selection(selected + 1, len);
+                            self.popup = Some(Popup::ModelPicker { filter, selected });
+                            return;
+                        }
+                        _ => {
+                            filter.input(key);
+                            let len =
+                                filtered_models(&self.model_entries(), &filter_text(&filter)).len();
+                            self.popup = Some(Popup::ModelPicker {
+                                filter,
+                                selected: clamp_selection(0, len),
+                            });
+                            return;
+                        }
+                    }
+                }
+                Popup::Confirm { action, .. } => {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                            self.confirm(action);
+                        }
+                        _ => {}
+                    }
+                    // Esc / 'n' / anything else just closes; destructive only on 'y'.
+                    return;
+                }
             }
             return;
         }
@@ -749,6 +883,15 @@ impl App {
                 self.open_add_files(String::new());
                 return;
             }
+            // Ctrl+F in the Files panel: pick files with fzf (if installed).
+            KeyCode::Char('f') if ctrl && self.focus == Focus::Files => {
+                if self.run.is_some() {
+                    self.set_message("Cannot add files while a job is running", true);
+                } else {
+                    self.pending_fzf = true;
+                }
+                return;
+            }
             KeyCode::Tab => {
                 self.focus = self.focus.next(1);
                 return;
@@ -782,7 +925,9 @@ impl App {
                 }
             }
             KeyCode::Char('d') => self.remove_file(),
-            KeyCode::Char('c') => self.clear_files(),
+            // `c` clears just the queue; `C` clears history too. Both confirm.
+            KeyCode::Char('c') => self.open_confirm_clear(ConfirmAction::ClearQueue),
+            KeyCode::Char('C') => self.open_confirm_clear(ConfirmAction::ClearHistory),
             _ => {}
         }
     }
@@ -797,6 +942,10 @@ impl App {
             KeyCode::Right => self.cycle_field(1),
             KeyCode::Char(' ') => self.toggle_or_cycle(),
             KeyCode::Enter => self.activate_field(),
+            // `e` on the Model row opens manual text entry for custom names/paths.
+            KeyCode::Char('e') if self.selected_field() == Field::Model => {
+                self.open_edit(Field::Model)
+            }
             _ => {}
         }
     }
@@ -845,6 +994,7 @@ impl App {
             Field::Language => settings.language.clone(),
             Field::OutputFormat => settings.output_format.clone(),
             Field::OutputDir => settings.output_dir.clone(),
+            Field::SearchDirs => settings.search_dirs.clone(),
             Field::Device => settings.device.clone(),
             Field::WordTimestamps => settings.word_timestamps.to_string(),
             Field::HighlightWords => settings.highlight_words.to_string(),
@@ -918,6 +1068,7 @@ impl App {
             Field::Language => self.settings.language = value,
             Field::OutputFormat => self.settings.output_format = value,
             Field::OutputDir => self.settings.output_dir = value,
+            Field::SearchDirs => self.settings.search_dirs = value,
             Field::Device => self.settings.device = value,
             Field::Threads => self.settings.threads = value,
             Field::Temperature => self.settings.temperature = value,
@@ -1014,13 +1165,27 @@ impl App {
 
     fn activate_field(&mut self) {
         let field = self.selected_field();
-        if field.is_bool() {
+        if field == Field::Model {
+            self.open_model_picker();
+        } else if field.is_bool() {
             self.toggle_bool(field);
         } else if field.is_editable() {
             self.open_edit(field);
         } else {
             self.cycle_field(1);
         }
+    }
+
+    fn open_model_picker(&mut self) {
+        let filter = text_area(
+            "",
+            " filter ",
+            "type to filter · ↑↓ · Enter · Ctrl+E manual · Esc",
+        );
+        self.popup = Some(Popup::ModelPicker {
+            filter,
+            selected: 0,
+        });
     }
 
     fn open_edit(&mut self, field: Field) {
@@ -1033,7 +1198,7 @@ impl App {
         self.popup = Some(Popup::Edit { field, area });
     }
 
-    fn open_add_files(&mut self, initial: String) {
+    pub fn open_add_files(&mut self, initial: String) {
         if self.run.is_some() {
             self.set_message("Cannot add files while a job is running", true);
             return;
@@ -1047,12 +1212,12 @@ impl App {
     }
 
     pub fn add_paths(&mut self, text: &str) -> usize {
-        let mut added = 0usize;
         let mut seen: std::collections::HashSet<PathBuf> = self
             .files
             .iter()
             .map(|file| canonical_or_clone(&file.path))
             .collect();
+        let mut added_paths: Vec<PathBuf> = Vec::new();
 
         for raw in text.lines() {
             let raw = raw.trim().trim_matches('"').trim_matches('\'').trim();
@@ -1073,10 +1238,10 @@ impl App {
                         let key = canonical_or_clone(&entry);
                         if seen.insert(key) {
                             self.files.push(FileItem {
-                                path: entry,
+                                path: entry.clone(),
                                 status: FileStatus::Pending,
                             });
-                            added += 1;
+                            added_paths.push(entry);
                         }
                     }
                 }
@@ -1089,6 +1254,42 @@ impl App {
             }
         }
 
+        self.finish_add(added_paths)
+    }
+
+    /// Add already-resolved paths (e.g. from fzf) without re-globbing them.
+    pub fn add_exact_paths(&mut self, paths: &[PathBuf]) -> usize {
+        let mut seen: std::collections::HashSet<PathBuf> = self
+            .files
+            .iter()
+            .map(|file| canonical_or_clone(&file.path))
+            .collect();
+        let mut added_paths: Vec<PathBuf> = Vec::new();
+
+        for path in paths {
+            if path.is_dir() {
+                self.log_warn(format!("Not a file: {}", path.display()));
+                continue;
+            }
+            let key = canonical_or_clone(path);
+            if seen.insert(key) {
+                self.files.push(FileItem {
+                    path: path.clone(),
+                    status: FileStatus::Pending,
+                });
+                added_paths.push(path.clone());
+            }
+        }
+
+        self.finish_add(added_paths)
+    }
+
+    fn finish_add(&mut self, added_paths: Vec<PathBuf>) -> usize {
+        let added = added_paths.len();
+        if added > 0 {
+            config::merge_recent(&mut self.recent, &added_paths);
+            let _ = config::save_recent(&self.recent);
+        }
         if !self.files.is_empty() {
             self.file_state.select(Some(self.files.len() - 1));
         }
@@ -1124,6 +1325,49 @@ impl App {
         self.files.clear();
         self.file_state.select(None);
         self.set_message("File list cleared", false);
+    }
+
+    /// Clear history = empty queue + recent files, and erase `file=` from
+    /// config.conf plus the `history.conf` recent list. Settings are kept.
+    fn clear_history(&mut self) {
+        if self.run.is_some() {
+            self.set_message("Cannot clear history while a job is running", true);
+            return;
+        }
+        self.files.clear();
+        self.file_state.select(None);
+        self.recent.clear();
+
+        // Rewrite config without file entries, and empty history.conf.
+        let _ = config::save(&self.settings, &[]);
+        let _ = config::save_recent(&[]);
+
+        self.log_info("History cleared: queue, recent files, saved file list.");
+        self.set_message("History cleared", false);
+    }
+
+    fn open_confirm_clear(&mut self, action: ConfirmAction) {
+        if self.run.is_some() {
+            self.set_message("Cannot modify the list while a job is running", true);
+            return;
+        }
+        let message = match action {
+            ConfirmAction::ClearQueue => {
+                "Clear the file list? (history is kept) — [y/N]".to_string()
+            }
+            ConfirmAction::ClearHistory => {
+                "Clear history? Queue + recent files + saved list removed; settings kept — [y/N]"
+                    .to_string()
+            }
+        };
+        self.popup = Some(Popup::Confirm { message, action });
+    }
+
+    fn confirm(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::ClearQueue => self.clear_files(),
+            ConfirmAction::ClearHistory => self.clear_history(),
+        }
     }
 
     pub fn start_run(&mut self) {
@@ -1207,6 +1451,9 @@ impl App {
         self.progress = Progress::new(paths.len());
         self.last_outcome = None;
         self.quit_when_done = false;
+        // Remember what we actually processed in history.
+        config::merge_recent(&mut self.recent, &paths);
+        let _ = config::save_recent(&self.recent);
         self.log_info(format!(
             "Running {} file(s) · model {} · {} · {}",
             paths.len(),
@@ -1345,11 +1592,14 @@ impl App {
                 self.set_message(err, true);
             }
         }
+        let _ = config::save_recent(&self.recent);
     }
 
     pub fn persist(&self) -> Result<PathBuf, String> {
         let paths: Vec<PathBuf> = self.files.iter().map(|file| file.path.clone()).collect();
-        config::save(&self.settings, &paths)
+        let saved = config::save(&self.settings, &paths);
+        let _ = config::save_recent(&self.recent);
+        saved
     }
 
     pub fn progress_label(&self) -> String {
@@ -1403,7 +1653,7 @@ impl App {
         }
         match self.focus {
             Focus::Files => (
-                "a add files · d remove · c clear · Tab next panel".to_string(),
+                "a add · Ctrl+F fzf · d remove · c clear · C clear history · Tab next".to_string(),
                 false,
             ),
             Focus::Options => (self.selected_field().help().to_string(), false),
@@ -1418,8 +1668,64 @@ impl App {
         if self.run.is_some() {
             "F5 run · F6 cancel · Tab switch panel · Ctrl+C quit after the job".to_string()
         } else {
-            "F5 run · a add files · ? help · Ctrl+S save · q quit".to_string()
+            "F5 run · a add · Ctrl+F fzf · ? help · Ctrl+S save · q quit".to_string()
         }
+    }
+
+    /// All model rows for the picker: downloaded first, then available-to-
+    /// download, with current custom model inserted, plus `turbo` alias.
+    pub fn model_entries(&self) -> Vec<ModelEntry> {
+        let model_dir = self.settings.model_dir.clone();
+        let current = self.settings.model.trim().to_string();
+
+        let mut names = config::model_choices(&model_dir);
+        if !names.iter().any(|name| name == "turbo") {
+            names.push("turbo".to_string());
+        }
+        if !current.is_empty() && !names.contains(&current) {
+            names.insert(0, current);
+        }
+
+        let mut entries: Vec<ModelEntry> = names
+            .into_iter()
+            .map(|name| {
+                let file = config::model_file(&name, &model_dir);
+                let present = file.is_some();
+                let size = file.and_then(|path| fs::metadata(path).ok().map(|meta| meta.len()));
+                let alias_of = (name == "turbo").then(|| "large-v3-turbo".to_string());
+                ModelEntry {
+                    name,
+                    present,
+                    size,
+                    alias_of,
+                }
+            })
+            .collect();
+
+        // Stable sort: downloaded (present) first, keep order within groups.
+        entries.sort_by_key(|entry| !entry.present);
+        entries
+    }
+
+    pub fn filtered_model_entries(&self, query: &str) -> Vec<ModelEntry> {
+        filtered_models(&self.model_entries(), query)
+    }
+
+    /// Candidate list for the fzf file picker: recent + queue + media scan.
+    pub fn fzf_candidates(&self) -> Vec<PathBuf> {
+        let queued: Vec<PathBuf> = self.files.iter().map(|file| file.path.clone()).collect();
+
+        let mut roots = config::search_roots(&self.settings.search_dirs);
+        for path in &self.recent {
+            if let Some(parent) = path.parent() {
+                if parent.is_dir() && !roots.iter().any(|root| root == parent) {
+                    roots.push(parent.to_path_buf());
+                }
+            }
+        }
+
+        let scanned = crate::picker::scan_media(&roots);
+        crate::picker::merge_candidates(&self.recent, &queued, scanned)
     }
 
     pub fn log_info(&mut self, text: impl Into<String>) {
@@ -1499,6 +1805,41 @@ fn cycle_owned(current: &str, options: &[String], delta: i32) -> String {
 
 fn canonical_or_clone(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Case-insensitive subsequence ("fuzzy") match on `query`.
+pub fn fuzzy_match(haystack: &str, query: &str) -> bool {
+    let haystack = haystack.to_lowercase();
+    let mut hay = haystack.chars();
+    query
+        .trim()
+        .to_lowercase()
+        .chars()
+        .all(|needle| hay.any(|ch| ch == needle))
+}
+
+pub fn filtered_models(entries: &[ModelEntry], query: &str) -> Vec<ModelEntry> {
+    let query = query.trim();
+    if query.is_empty() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .filter(|entry| fuzzy_match(&entry.name, query))
+        .cloned()
+        .collect()
+}
+
+pub fn filter_text(area: &TextArea<'static>) -> String {
+    area.lines().join(" ")
+}
+
+pub fn clamp_selection(selected: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        selected.min(len - 1)
+    }
 }
 
 /// Expand glob patterns passed on the command line (`whisper-tui 'clips/*.mp4'`).
@@ -1606,5 +1947,45 @@ mod tests {
         assert!(names.contains(&"missing.mp4".to_string()));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fuzzy_match_is_subsequence_case_insensitive() {
+        assert!(fuzzy_match("large-v3-turbo", "l3t"));
+        assert!(fuzzy_match("large-v3-turbo", "LARGE"));
+        assert!(fuzzy_match("tiny", ""));
+        assert!(!fuzzy_match("tiny", "large"));
+    }
+
+    #[test]
+    fn filtered_models_keeps_order_and_status() {
+        let entries = vec![
+            ModelEntry {
+                name: "tiny".to_string(),
+                present: true,
+                size: Some(10),
+                alias_of: None,
+            },
+            ModelEntry {
+                name: "large-v3".to_string(),
+                present: false,
+                size: None,
+                alias_of: None,
+            },
+        ];
+        assert_eq!(filtered_models(&entries, "").len(), 2);
+        let filtered = filtered_models(&entries, "tiny");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "tiny");
+        assert!(filtered[0].present);
+        assert_eq!(filtered[0].status_label(), "[ready]");
+        assert_eq!(entries[1].status_label(), "[download]");
+    }
+
+    #[test]
+    fn clamp_selection_handles_empty() {
+        assert_eq!(clamp_selection(5, 0), 0);
+        assert_eq!(clamp_selection(5, 3), 2);
+        assert_eq!(clamp_selection(1, 3), 1);
     }
 }

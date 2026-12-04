@@ -6,7 +6,9 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::{display_name, App, Focus, Popup, FIELDS};
+use crate::app::{
+    clamp_selection, display_name, filter_text, App, Focus, ModelEntry, Popup, FIELDS,
+};
 use crate::config;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -62,6 +64,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 area: text_area,
             } => draw_edit(frame, area, text_area),
             Popup::AddFiles { area: text_area } => draw_add_files(frame, area, text_area),
+            Popup::ModelPicker { filter, selected } => {
+                let entries = app.filtered_model_entries(&filter_text(filter));
+                draw_model_picker(frame, area, filter, *selected, &entries);
+            }
+            Popup::Confirm { message, .. } => draw_confirm(frame, area, message),
         }
     }
 }
@@ -370,6 +377,137 @@ fn draw_add_files(frame: &mut Frame, area: Rect, text_area: &tui_textarea::TextA
     frame.render_widget(text_area, rect);
 }
 
+/// Native model picker: filter input on top, grouped list below.
+fn draw_model_picker(
+    frame: &mut Frame,
+    area: Rect,
+    filter: &tui_textarea::TextArea,
+    selected: usize,
+    entries: &[ModelEntry],
+) {
+    let width = area.width.saturating_sub(4).min(80);
+    let height = area.height.saturating_sub(4).clamp(8, 24);
+    let rect = centered_rect(width, height, area);
+    frame.render_widget(Clear, rect);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Model · type to filter · Enter select · Ctrl+E manual · Esc cancel ");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(inner);
+
+    frame.render_widget(filter, chunks[0]);
+
+    let selected = clamp_selection(selected, entries.len());
+    let dim = Style::default().fg(Color::DarkGray);
+    let key_style = Style::default().fg(Color::Yellow);
+
+    // Split into groups while keeping a global selection index.
+    let downloaded = entries.iter().filter(|e| e.present).count();
+    let total = entries.len();
+
+    let mut items: Vec<ListItem> = Vec::new();
+    let mut last_group: Option<bool> = None;
+
+    for (index, entry) in entries.iter().enumerate() {
+        if last_group != Some(entry.present) {
+            last_group = Some(entry.present);
+            let title = if entry.present {
+                format!("── Downloaded ({downloaded}) ──")
+            } else {
+                format!(
+                    "── Available, downloads on first use ({}) ──",
+                    total - downloaded
+                )
+            };
+            items.push(ListItem::new(Line::from(Span::styled(title, dim))));
+        }
+
+        let status = if entry.present {
+            Span::styled(entry.status_label(), Style::default().fg(Color::Green))
+        } else {
+            Span::styled(entry.status_label(), Style::default().fg(Color::Yellow))
+        };
+        let size = match entry.size {
+            Some(bytes) => Span::styled(format!("  {}", format_size(bytes)), dim),
+            None => Span::raw(""),
+        };
+        let alias = match &entry.alias_of {
+            Some(target) => Span::styled(format!("  alias → {target}"), dim),
+            None => Span::raw(""),
+        };
+
+        let marker = if index == selected { "▌" } else { " " };
+        let name_style = if index == selected {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let spans = vec![
+            Span::styled(marker, Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("{} ", if index == selected { "›" } else { " " }),
+                key_style,
+            ),
+            Span::styled(format!("{:<18}", entry.name), name_style),
+            status,
+            size,
+            alias,
+        ];
+
+        items.push(ListItem::new(Line::from(spans)));
+    }
+
+    if items.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            "No models match.",
+            dim,
+        ))));
+    }
+
+    frame.render_widget(List::new(items), chunks[1]);
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.0} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.0} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn draw_confirm(frame: &mut Frame, area: Rect, message: &str) {
+    let width = area.width.saturating_sub(4).min(70);
+    let height = 5.min(area.height);
+    let rect = centered_rect(width, height, area);
+    frame.render_widget(Clear, rect);
+    let body = format!("\n{message}");
+    let paragraph = Paragraph::new(body)
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Red))
+                .title(" Confirm · y/Enter = yes · n/Esc = cancel "),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, rect);
+}
+
 fn draw_help(frame: &mut Frame, area: Rect, scroll: u16) {
     let width = area.width.saturating_sub(4).min(84);
     let height = area.height.saturating_sub(2).min(30);
@@ -439,8 +577,16 @@ fn help_lines() -> Vec<Line<'static>> {
             Span::styled("add paths (one per line)", dim),
         ]),
         Line::from(vec![
-            Span::styled("  d / c            ", key),
-            Span::styled("remove / clear the list", dim),
+            Span::styled("  d                ", key),
+            Span::styled("remove selected file", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("  Ctrl+F           ", key),
+            Span::styled("pick files with fzf (optional)", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("  c / C            ", key),
+            Span::styled("clear list / clear history (confirm)", dim),
         ]),
         Line::from(""),
         Line::from(Span::styled("OPTIONS", head)),
@@ -455,6 +601,14 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from(vec![
             Span::styled("  Enter            ", key),
             Span::styled("edit text or change value", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("  Model + Enter    ", key),
+            Span::styled("model picker: filter, [ready]/[download], size", dim),
+        ]),
+        Line::from(vec![
+            Span::styled("  Model + e        ", key),
+            Span::styled("manual model name / .pt path", dim),
         ]),
         Line::from(""),
         Line::from(Span::styled("LOG", head)),
@@ -482,6 +636,14 @@ fn help_lines() -> Vec<Line<'static>> {
         )),
         Line::from(Span::styled(
             "  Change the current model with Enter on the Model row.",
+            dim,
+        )),
+        Line::from(Span::styled(
+            "  Search dirs: comma-separated folders scanned by Ctrl+F.",
+            dim,
+        )),
+        Line::from(Span::styled(
+            "  Clear history (C) removes queue + recent; settings are kept.",
             dim,
         )),
     ]

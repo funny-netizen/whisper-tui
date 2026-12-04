@@ -6,7 +6,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Whisper models should not live in `~/.cache` because that directory is
 /// routinely cleared. This is the default model directory used by the TUI.
@@ -15,6 +15,10 @@ pub const DEFAULT_MODEL_DIR: &str = "/home/suckseed/Models/whisper";
 pub const TASKS: &[&str] = &["transcribe", "translate"];
 pub const FORMATS: &[&str] = &["all", "txt", "srt", "vtt", "tsv", "json"];
 pub const DEVICES: &[&str] = &["cuda", "cpu", "mps"];
+
+/// Default roots scanned for media when opening the fzf picker. Comma
+/// separated. `~` is expanded; entries that do not exist are skipped.
+pub const DEFAULT_SEARCH_DIRS: &str = "~/Videos,~/Downloads,~/Music,~/Documents,.";
 
 /// Languages shown by the left/right selector. Any other whisper language code
 /// (or full name) can still be typed manually with Enter.
@@ -48,6 +52,7 @@ pub struct Settings {
     pub language: String,
     pub output_format: String,
     pub output_dir: String,
+    pub search_dirs: String,
     pub device: String,
     pub word_timestamps: bool,
     pub highlight_words: bool,
@@ -84,6 +89,7 @@ impl Default for Settings {
             language: "auto".to_string(),
             output_format: "all".to_string(),
             output_dir: ".".to_string(),
+            search_dirs: DEFAULT_SEARCH_DIRS.to_string(),
             device: "cuda".to_string(),
             word_timestamps: false,
             highlight_words: false,
@@ -113,6 +119,7 @@ impl Settings {
             ("language", self.language.clone()),
             ("output_format", self.output_format.clone()),
             ("output_dir", self.output_dir.clone()),
+            ("search_dirs", self.search_dirs.clone()),
             ("device", self.device.clone()),
             ("word_timestamps", self.word_timestamps.to_string()),
             ("highlight_words", self.highlight_words.to_string()),
@@ -202,6 +209,7 @@ pub fn load() -> Loaded {
                     "language" => settings.language = value,
                     "output_format" => settings.output_format = value,
                     "output_dir" => settings.output_dir = value,
+                    "search_dirs" => settings.search_dirs = value,
                     "device" => settings.device = value,
                     "word_timestamps" => settings.word_timestamps = as_bool(&value),
                     "highlight_words" => settings.highlight_words = as_bool(&value),
@@ -256,6 +264,136 @@ pub fn save(settings: &Settings, files: &[PathBuf]) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Maximum number of recent files remembered in history.
+pub const MAX_RECENT: usize = 200;
+
+/// Recent files live in a separate file next to `config.conf`, so clearing
+/// history never loses the current option settings, and vice versa.
+pub fn history_path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("whisper-tui").join("history.conf"))
+}
+
+pub fn load_recent() -> Vec<PathBuf> {
+    let mut recent = Vec::new();
+    if let Some(path) = history_path() {
+        if let Ok(text) = fs::read_to_string(path) {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let Some((key, raw)) = line.split_once('=') else {
+                    continue;
+                };
+                if key.trim() != "recent" {
+                    continue;
+                }
+                let value = unescape(raw.trim());
+                if !value.is_empty() {
+                    recent.push(expand_path(&value));
+                }
+            }
+        }
+    }
+    recent
+}
+
+pub fn save_recent(files: &[PathBuf]) -> Result<PathBuf, String> {
+    let path = history_path()
+        .ok_or_else(|| "Could not determine the configuration directory".to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create {}: {err}", parent.display()))?;
+    }
+    let mut out = String::new();
+    out.push_str("# whisper-tui recent files — generated automatically, safe to edit\n");
+    for file in files.iter().take(MAX_RECENT) {
+        out.push_str("recent=");
+        out.push_str(&escape(&file.to_string_lossy()));
+        out.push('\n');
+    }
+    fs::write(&path, out).map_err(|err| format!("Failed to write {}: {err}", path.display()))?;
+    Ok(path)
+}
+
+/// Move `paths` to the front of `recent`, de-duplicated, capped at MAX_RECENT.
+pub fn merge_recent(recent: &mut Vec<PathBuf>, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut incoming: Vec<PathBuf> = paths.to_vec();
+    incoming.retain(|p| !p.as_os_str().is_empty());
+    if incoming.is_empty() {
+        return;
+    }
+    let mut merged: Vec<PathBuf> = Vec::with_capacity(incoming.len() + recent.len());
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // Most recently added first; preserve order within `paths`.
+    incoming.reverse();
+    for path in incoming {
+        let key = canonical_key(&path);
+        if seen.insert(key) {
+            merged.push(path);
+        }
+    }
+    for path in recent.iter() {
+        let key = canonical_key(path);
+        if seen.insert(key) {
+            merged.push(path.clone());
+        }
+    }
+    merged.truncate(MAX_RECENT);
+    *recent = merged;
+}
+
+pub fn canonical_key(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Parse a comma-separated `search_dirs` list into existing directories.
+pub fn search_roots(spec: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let dir = expand_path(part);
+        if !dir.is_dir() {
+            continue;
+        }
+        if seen.insert(canonical_key(&dir)) {
+            roots.push(dir);
+        }
+    }
+    roots
+}
+
+/// `turbo` and `large-v3-turbo` are aliases for the same weights file.
+pub fn model_file(model: &str, model_dir: &str) -> Option<PathBuf> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if model.contains('/') || model.ends_with(".pt") {
+        let path = expand_path(model);
+        return path.is_file().then_some(path);
+    }
+    let dir = expand_path(model_dir);
+    let mut names = vec![model];
+    if model == "turbo" || model == "large-v3-turbo" {
+        names = vec!["large-v3-turbo", "turbo"];
+    }
+    names
+        .iter()
+        .map(|name| dir.join(format!("{name}.pt")))
+        .find(|path| path.is_file())
+}
+
 /// Names of `.pt` files currently in the model directory, in display order.
 pub fn discover_models(model_dir: &str) -> Vec<String> {
     let mut found = Vec::new();
@@ -293,22 +431,7 @@ pub fn model_choices(model_dir: &str) -> Vec<String> {
 
 /// `turbo` and `large-v3-turbo` are aliases for the same weights.
 pub fn model_present(model: &str, model_dir: &str) -> bool {
-    let model = model.trim();
-    if model.is_empty() {
-        return false;
-    }
-    if model.contains('/') || model.ends_with(".pt") {
-        return expand_path(model).is_file();
-    }
-
-    let dir = expand_path(model_dir);
-    let mut names = vec![model];
-    if model == "turbo" || model == "large-v3-turbo" {
-        names = vec!["large-v3-turbo", "turbo"];
-    }
-    names
-        .iter()
-        .any(|name| dir.join(format!("{name}.pt")).is_file())
+    model_file(model, model_dir).is_some()
 }
 
 pub fn is_executable_on_path(program: &str) -> Option<PathBuf> {
@@ -318,16 +441,34 @@ pub fn is_executable_on_path(program: &str) -> Option<PathBuf> {
     }
     if program.contains('/') {
         let path = expand_path(program);
-        return path.is_file().then_some(path);
+        return is_executable(&path).then_some(path);
     }
     let paths = env::var_os("PATH")?;
     for dir in env::split_paths(&paths) {
         let candidate = dir.join(program);
-        if candidate.is_file() {
+        if is_executable(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+fn is_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::metadata(path) {
+            Ok(meta) => meta.permissions().mode() & 0o111 != 0,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn pick_default_model(model_dir: &str) -> String {
