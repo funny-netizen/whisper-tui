@@ -472,7 +472,10 @@ impl App {
     }
 
     fn log_startup(&mut self) {
-        self.log_info("whisper-tui 0.1.0 — TUI wrapper for openai-whisper");
+        self.log_info(format!(
+            "whisper-tui {} — TUI wrapper for openai-whisper",
+            env!("CARGO_PKG_VERSION")
+        ));
 
         match config::is_executable_on_path(&self.settings.whisper_bin) {
             Some(path) => self.log_info(format!("whisper found: {}", path.display())),
