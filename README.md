@@ -300,4 +300,4 @@ Arch Linux, pacman, GRUB, systemd, Wayland
 
 ## License
 
-MIT.
+Licensed under the MIT License. See [LICENSE](LICENSE) for details.
